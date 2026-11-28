@@ -5,6 +5,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { Worker } = require('worker_threads');
 const { loadConfig, publicConfig, SEARCH_MODES, VECTOR_MODES } = require('./lib/config');
+const { watchVectors } = require('./lib/vector-state');
 const { rewriteLucene, luceneFields } = require('./lib/lucene');
 const { createLdapAuth } = require('./lib/auth/ldap');
 const { createSmbDownloader, contentDisposition } = require('./lib/downloaders/smb');
@@ -19,6 +20,7 @@ const { version: VERSION } = require('./package.json');
 const PORT = process.env.PORT || 3000;
 
 const opensearch = createOpenSearchClient(config.opensearch);
+const vectorState = watchVectors(config, opensearch);
 const collections = openCollections(config.collections.db_path);
 const SEARCH_INDEX = config.opensearch.index;
 const F = config.fields;
@@ -1455,11 +1457,13 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: status < 500 && err.expose ? err.message : 'Internal server error' });
 });
 
-app.listen(PORT, () => {
+// With vector.enabled: auto, find out before taking searches whether the index has vectors.
+vectorState.check().finally(() => app.listen(PORT, () => {
   console.log(`Frogmouth Search ${VERSION} listening on port ${PORT}`);
   console.log(`Config loaded from ${config.configPath}`);
   console.log(`OpenSearch at ${opensearch.describe()}, index ${SEARCH_INDEX}`);
   console.log(`Auth: ${auth.describe()}`);
   console.log(`Collections: ${collections.describe()}`);
   for (const [scheme, d] of Object.entries(downloaders)) console.log(`Downloads (${scheme}): ${d.describe()}`);
-});
+  console.log(`Vector search: ${config.vector.mode === 'auto' ? `auto (${config.vector.enabled ? 'on' : 'off'} for now)` : config.vector.mode}`);
+}));

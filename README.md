@@ -18,7 +18,8 @@ so it can front any index that carries per-document roles.
 - Full-text search with highlighting and `"exact phrase"` queries, or browse
   by filters alone.
 - Optional semantic and hybrid search over an index with passage vectors
-  (Pelican's vector search), with the same access filtering. Off by default.
+  (Pelican's vector search), with the same access filtering. On whenever the
+  index has them.
 - One-click scopes per source (e.g. files, mail, SharePoint), and filters for
   file type (with groups such as Images or Documents), source, sender,
   recipient, attachment name and date range, combined with AND or OR. Any
@@ -97,7 +98,7 @@ come from the environment.
 | `sources` | Scope buttons, and what each source's results do (download or link) |
 | `filters`, `types` | Filter list; file-type aliases and groups |
 | `downloads` | Downloaders by URL scheme (`smb`, using a `shares.yaml`) |
-| `vector` | Semantic and hybrid search (`VECTOR_ENABLED`), off by default. Needs Pelican's vector search; adds a Keyword / Semantic / Hybrid switch, and improves board suggestions |
+| `vector` | Semantic and hybrid search (`VECTOR_ENABLED`): `auto` by default, which turns them on whenever the index has Pelican's passage vectors (checked every minute, so a rebuild on Pelican's admin portal needs no change here); `true` or `false` to force them. Adds a Keyword / Semantic / Hybrid switch, and improves board suggestions |
 | `collections` | Where users' collections are stored: an SQLite file, `data/collections.db` by default (`/app/data` in the image; `COLLECTIONS_DB` to move it), and whether to offer the evidence board (`BOARD_ENABLED`, on by default) |
 
 Collections live in that file, so keep it on a volume and back it up: the
