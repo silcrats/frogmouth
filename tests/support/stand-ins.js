@@ -79,6 +79,16 @@ function matches(doc, clause) {
   return true;  // match_all, and nearest-neighbour queries: everything is some distance away
 }
 
+// Pelican's whole-document vector, for tests of an index that has it.
+if (process.env.STUB_DOC_VECTORS) {
+  for (const doc of docs) {
+    if (!doc.content_embedding) continue;
+    const sum = doc.content_embedding[0].knn.map((_, i) => doc.content_embedding.reduce((t, p) => t + p.knn[i], 0));
+    const norm = Math.hypot(...sum) || 1;
+    doc.content_embedding_mean = sum.map(x => x / norm);
+  }
+}
+
 function pick(doc, fields) {
   if (!Array.isArray(fields)) return doc;
   const kept = {};
@@ -108,6 +118,7 @@ function parseError() {
   return { error: { root_cause: [{ type: 'query_shard_exception', reason: 'Failed to parse query [stand-in]' }], type: 'search_phase_execution_exception', reason: 'all shards failed' }, status: 400 };
 }
 
+let indexHasVectors = Boolean(process.env.STUB_INDEX_VECTORS);
 http.createServer((req, res) => {
   let raw = '';
   req.on('data', chunk => { raw += chunk; });
@@ -120,6 +131,14 @@ http.createServer((req, res) => {
     if (req.url === '/__grant') { secret().role = ['1alice']; return reply(200, {}); }
     if (req.url === '/__reset') { docs = makeDocs(); requests = []; return reply(200, {}); }
     if (req.url.startsWith('/__fail')) { failNext = Number(req.url.split('=')[1]) || 1; return reply(200, {}); }
+    if (req.url === '/__vectors_on') { indexHasVectors = true; return reply(200, {}); }
+    if (req.url === '/__vectors_off') { indexHasVectors = false; return reply(200, {}); }
+    // Whether the index has passage vectors (vector.enabled: auto asks).
+    if (req.url.includes('/_field_caps')) {
+      if (failNext > 0) { failNext--; return reply(500, { error: 'stand-in failure' }); }
+      return reply(200, { indices: ['documents'], fields: indexHasVectors
+        ? { 'content_embedding.knn': { knn_vector: { type: 'knn_vector', searchable: true, aggregatable: false } } } : {} });
+    }
     if (!req.url.includes('_search')) return reply(200, { count: docs.length });
     const body = JSON.parse(raw || '{}');
     requests.push(body);

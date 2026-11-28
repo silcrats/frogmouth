@@ -130,9 +130,10 @@ search_fields:
   - email_attachments^1.5
 
 # ---------------------------------------------------------------------
-# Vector (semantic) search. Off by default; needs an index built with
-# passage vectors and a default search pipeline that supplies the model
-# (Pelican: vector.enabled in its pelican.yaml). When on, a Mode switch
+# Vector (semantic) search. By default on whenever the index has passage
+# vectors and a default search pipeline that supplies the model (Pelican:
+# vector.enabled in its pelican.yaml, or a rebuild on its admin portal's
+# Index page). When on, a Mode switch
 # offers Keyword, Semantic (closest passages in meaning) and Hybrid (both,
 # scores blended). The OpenSearch account needs the ML predict permission
 # (Pelican's opensearch-users job grants it to pelican-reader).
@@ -141,11 +142,17 @@ search_fields:
 #   default_mode  keyword, semantic or hybrid
 # ---------------------------------------------------------------------
 vector:
-  enabled: "${VECTOR_ENABLED:-false}"
+  # true, false, or auto: on whenever the index has passage vectors (checked
+  # every minute), so a Pelican rebuild that adds or removes them needs no
+  # change here.
+  enabled: "${VECTOR_ENABLED:-auto}"
   field: content_embedding
   # The passages' text, in the same order as their vectors. Quoted as evidence
   # for the board's "similar meaning" suggestions.
   chunk_field: content_chunks
+  # One vector for each whole document, from the Pelican release after 0.5. Documents without it
+  # still work: their passages' vectors are fetched and averaged instead.
+  doc_field: content_embedding_mean
   k: 100
   default_mode: keyword
 

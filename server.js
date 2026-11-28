@@ -1,14 +1,17 @@
 const express = require('express');
 const session = require('express-session');
 const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { Worker } = require('worker_threads');
 const { loadConfig, publicConfig, SEARCH_MODES, VECTOR_MODES } = require('./lib/config');
+const { watchVectors } = require('./lib/vector-state');
 const { rewriteLucene, luceneFields } = require('./lib/lucene');
 const { createLdapAuth } = require('./lib/auth/ldap');
 const { createSmbDownloader, contentDisposition } = require('./lib/downloaders/smb');
 const { createOpenSearchClient } = require('./lib/opensearch');
 const { openCollections, MAX_ITEMS } = require('./lib/collections');
 const { parseDocDate, timelineBuckets, timelineDays } = require('./lib/timeline');
-const { suggestBoard, rateGroup, closestPassages } = require('./lib/board-suggest');
 const { streamCollectionZip, safeEntryName } = require('./lib/collection-zip');
 
 const config = loadConfig();
@@ -17,6 +20,7 @@ const { version: VERSION } = require('./package.json');
 const PORT = process.env.PORT || 3000;
 
 const opensearch = createOpenSearchClient(config.opensearch);
+const vectorState = watchVectors(config, opensearch);
 const collections = openCollections(config.collections.db_path);
 const SEARCH_INDEX = config.opensearch.index;
 const F = config.fields;
@@ -55,9 +59,9 @@ app.use(session({
     secure: config.session.secure_cookie,
   }
 }));
-// A long selection of results can far exceed the default limit below (1,000
+// A long selection of results can far exceed the default limit below (5,000
 // ids of up to 2,048 characters), but only from someone signed in.
-app.post(['/api/collections/:id/items/bulk', '/api/collections/:id/items/bulk-remove'], requireAuth, express.json({ limit: '3mb' }));
+app.post(['/api/collections/:id/items/bulk', '/api/collections/:id/items/bulk-remove', '/api/collections/:id/board/groups'], requireAuth, express.json({ limit: '12mb' }));
 // With the board turned off (BOARD_ENABLED=false), none of its API answers.
 // Saved boards stay in the database for when it's turned back on.
 app.use('/api/collections/:id/board', (req, res, next) => {
@@ -65,7 +69,7 @@ app.use('/api/collections/:id/board', (req, res, next) => {
   res.status(404).json({ error: 'The board is turned off' });
 });
 // A full board is a large single save: every document's id, and every note.
-app.put('/api/collections/:id/board', requireAuth, express.json({ limit: '12mb' }));
+app.put('/api/collections/:id/board', requireAuth, express.json({ limit: '20mb' }));
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public'), { index: false }));
 
@@ -422,7 +426,7 @@ function collectionFilter(req, id = queryParam(req, 'collection')) {
 // /api/search and "add all results to a collection" so that they always
 // match the same documents. depth: how far down the results it'll be read,
 // which hybrid search has to be told.
-function buildSearchQuery(req, depth = config.vector.k, collectionId) {
+function buildSearchQuery(req, depth = config.vector.k, collectionId, docIds) {
   const qRaw = queryParam(req, 'q').trim();
   // "quoted" search: require the exact phrase, not just all/any of its
   // words anywhere in the field.
@@ -434,7 +438,8 @@ function buildSearchQuery(req, depth = config.vector.k, collectionId) {
   // with none set it lists everything the signed-in user can see (still capped
   // by role + pagination) -- match_all in place of the text search below.
   const filterBool = buildFilterBool(filters, logic, dateFrom, dateTo, queryParam(req, 'scope'), req.session.user.roles);
-  filterBool.push(...collectionFilter(req, collectionId));
+  // docIds: a given set of documents, such as a board's, in place of a collection.
+  filterBool.push(...(docIds ? [{ terms: { [F.id]: docIds } }] : collectionFilter(req, collectionId)));
   const mode = searchMode(req, q);
 
   const textMatch = mode === 'advanced' ? advancedQuery(qRaw) : q ? {
@@ -649,6 +654,27 @@ function dayParam(req, name) {
 // with counts per period and per day for the charts. from (inclusive) and to (exclusive)
 // zoom in: both the chart and the list cover just that range. Undated
 // documents are listed last, and only when not zoomed in.
+// The timeline's view of a board: each group with how many of these documents
+// it holds, and each document card's group and note. "Not in a group" covers
+// documents that aren't on the board at all, too.
+const UNGROUPED = 'none';
+function timelineBoard(board, docIds) {
+  const groups = new Map(board.groups.map(g => [g.id, { id: g.id, title: g.title || 'Untitled group', color: g.color, count: 0 }]));
+  const cards = new Map();
+  for (const o of board.objects) {
+    if (o.kind !== 'doc') continue;
+    const group = groups.get(o.group);
+    cards.set(o.doc_id, { group: group ? { id: group.id, title: group.title, color: group.color } : null, note: o.text || '' });
+  }
+  let ungrouped = 0;
+  for (const docId of docIds) {
+    const group = groups.get(cards.get(docId)?.group?.id);
+    if (group) group.count++;
+    else ungrouped++;
+  }
+  return { groups: [...groups.values()], ungrouped, cards };
+}
+
 app.get('/api/collections/:id/timeline', requireAuth, async (req, res) => {
   const owner = collectionOwner(req);
   const { id, name, description } = collections.get(owner, req.params.id);
@@ -662,13 +688,23 @@ app.get('/api/collections/:id/timeline', requireAuth, async (req, res) => {
   const from = dayParam(req, 'from');
   const to = dayParam(req, 'to');
   const zoomed = from !== null || to !== null;
+  const stored = config.collections.board ? collections.board(owner, id) : null;
+  // A group deleted from the board since (in another window, say) means all of them;
+  // the answer says which was used.
+  const asked = stored ? queryParam(req, 'group') : '';
+  const group = asked === UNGROUPED || stored?.groups.some(g => g.id === asked) ? asked : '';
   try {
     const matched = searching
       ? new Set((await osSearch({ size: MAX_ITEMS, _source: [F.id], query })).hits.hits.map(h => h._source[F.id]))
       : null;
     const ids = matched ? allIds.filter(docId => matched.has(docId)) : allIds;
     const hits = await visibleHits(req, ids, { source: [F.id, F.created] });
-    const entries = hits.map(h => ({ id: h._source[F.id], time: parseDocDate(h._source[F.created]) }));
+    // The board's groups, counted over what the chart would show for each, and a
+    // chosen group narrowing everything to its cards.
+    const board = stored && timelineBoard(stored, hits.map(h => h._source[F.id]));
+    const inGroup = docId => (board.cards.get(docId)?.group?.id || UNGROUPED) === group;
+    const entries = hits.filter(h => !group || inGroup(h._source[F.id]))
+      .map(h => ({ id: h._source[F.id], time: parseDocDate(h._source[F.created]) }));
     const undated = entries.filter(e => e.time === null).map(e => e.id);
     const allDated = entries.filter(e => e.time !== null);
     const dated = allDated
@@ -678,6 +714,11 @@ app.get('/api/collections/:id/timeline', requireAuth, async (req, res) => {
     const page = await pageOfIds(req, ordered, start, rows, ordered.length, textMatch);
     res.json({
       ...page,
+      ...(board && {
+        board: { groups: board.groups, ungrouped: board.ungrouped, group },
+        // What the board says about each card on this page: its group and your note.
+        cards: Object.fromEntries(page.docs.filter(d => board.cards.has(d.id)).map(d => [d.id, board.cards.get(d.id)])),
+      }),
       ...timelineBuckets(dated.map(e => e.time)),
       days: timelineDays(dated.map(e => e.time)),
       // Every day with a document, zoomed in or not, for moving between periods.
@@ -718,10 +759,38 @@ app.get('/api/collections/:id/board', requireAuth, async (req, res) => {
   }
 });
 
+// Searching a board's documents: the collection's and any still on the board,
+// best first, with highlighted passages for the first few for its Find list.
+const BOARD_FIND_PREVIEWS = 100;
+app.get('/api/collections/:id/board/search', requireAuth, async (req, res) => {
+  const owner = collectionOwner(req);
+  const { id } = collections.get(owner, req.params.id);
+  const board = collections.board(owner, id);
+  const docIds = [...new Set([...collections.items(owner, id), ...board.objects.filter(o => o.kind === 'doc').map(o => o.doc_id)])];
+  if (!queryParam(req, 'q').trim()) throw new BadRequest('Type something to search for');
+  const { query, textMatch } = buildSearchQuery(req, docIds.length, null, docIds);
+  try {
+    const ids = docIds.length
+      ? (await osSearch({ size: docIds.length, _source: [F.id], query })).hits.hits.map(h => h._source[F.id])
+      : [];
+    const { highlighting } = await pageOfIds(req, ids, 0, BOARD_FIND_PREVIEWS, ids.length, textMatch);
+    res.json({ ids, highlighting });
+  } catch (err) {
+    console.error('Board search error:', err.message);
+    sendSearchError(req, res, err, 'Could not search the board');
+  }
+});
+
 app.put('/api/collections/:id/board', requireAuth, (req, res) => {
   const { revision, board } = req.body || {};
   if (!Number.isInteger(revision)) throw new BadRequest('Invalid revision');
   res.json(collections.saveBoard(collectionOwner(req), req.params.id, revision, board));
+});
+
+// Ticked documents from the timeline, into a new group on the board.
+app.post('/api/collections/:id/board/groups', requireAuth, (req, res) => {
+  const { ids, title } = req.body || {};
+  res.status(201).json(collections.addBoardGroup(collectionOwner(req), req.params.id, ids, title));
 });
 
 // Named versions of a board, to go back to. They hold what the board does: ids,
@@ -758,27 +827,64 @@ app.delete('/api/collections/:id/board/versions/:versionId', requireAuth, (req, 
 const SUGGEST_BATCH = 100;
 // A document can have 100 passages of vectors, so these go a few at a time.
 const VECTOR_BATCH = 25;
-const boardSuggestions = new Set();  // owners with one running
+const SIGNATURE_BATCH = 500;
+// Requests to OpenSearch at once, for one person's suggestions.
+const SUGGEST_PARALLEL = 6;
+const boardSuggestions = new Map();  // owners with one running, and how far it's got
+// Running at once across everyone, each with a core to itself.
+const MAX_SUGGEST_WORKERS = Math.max(1, Math.min(4, Math.floor(os.availableParallelism() / 2)));
+const SUGGEST_WORKER_TIMEOUT_MS = 5 * 60 * 1000;
+let suggestWorkers = 0;
+
+function runSuggestWorker(task, input) {
+  suggestWorkers++;
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(path.join(__dirname, 'lib', 'board-suggest-worker.js'), { workerData: { task, input } });
+    const timer = setTimeout(() => {
+      worker.terminate();
+      reject(new Error('Board suggestions took too long'));
+    }, SUGGEST_WORKER_TIMEOUT_MS);
+    const finish = settle => value => {
+      clearTimeout(timer);
+      settle(value);
+    };
+    worker.once('message', finish(resolve));
+    worker.once('error', finish(reject));
+    worker.once('exit', code => finish(reject)(new Error(`Board suggestions stopped early (exit ${code})`)));
+  }).finally(() => { suggestWorkers--; });
+}
+
+// Calls work on each slice of ids, a few at a time.
+async function inBatches(ids, size, work) {
+  const slices = [];
+  for (let i = 0; i < ids.length; i += size) slices.push(ids.slice(i, i + size));
+  let next = 0;
+  const runner = async () => {
+    while (next < slices.length) await work(slices[next++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(SUGGEST_PARALLEL, slices.length) }, runner));
+}
 
 // Calls use(id, source) for each document among ids this user can see, with
 // its vectors and any extra fields, a batch at a time so that only what use
 // keeps stays in memory.
 async function forEachVectors(req, ids, extra, use) {
   const field = config.vector.field;
-  for (let i = 0; i < ids.length; i += VECTOR_BATCH) {
+  await inBatches(ids, VECTOR_BATCH, async slice => {
     const data = await osSearch({
-      size: VECTOR_BATCH,
+      size: slice.length,
       _source: [F.id, `${field}.knn`, ...extra],
-      query: { bool: { filter: [{ terms: { [F.id]: ids.slice(i, i + VECTOR_BATCH) } }, roleFilter(req.session.user.roles)] } },
+      query: { bool: { filter: [{ terms: { [F.id]: slice } }, roleFilter(req.session.user.roles)] } },
     });
     for (const hit of data.hits.hits) use(firstValue(hit._source[F.id]), hit._source);
-  }
+  });
 }
 
 // What's shown for each "similar meaning" suggestion: the passages that matched.
 async function addPassageEvidence(req, cards, connections) {
   const { field, chunk_field: chunkField } = config.vector;
   const meaning = connections.filter(c => c.kind === 'meaning');
+  if (!meaning.length) return;
   const docOf = new Map(cards.map(card => [card.id, card.doc.id]));
   const ids = [...new Set(meaning.flatMap(c => [docOf.get(c.from), docOf.get(c.to)]))];
   const passages = new Map();
@@ -786,41 +892,50 @@ async function addPassageEvidence(req, cards, connections) {
     const texts = source[chunkField] || [];
     passages.set(id, (source[field] || []).map((p, i) => ({ vector: Float32Array.from(unitVector(p.knn)), text: texts[i] })).filter(p => p.text));
   });
-  for (const c of meaning) {
-    c.reason = closestPassages(passages.get(docOf.get(c.from)) || [], passages.get(docOf.get(c.to)) || []) || c.reason;
-  }
+  const reasons = await runSuggestWorker('evidence', {
+    pairs: meaning.map(c => [passages.get(docOf.get(c.from)) || [], passages.get(docOf.get(c.to)) || []]),
+  });
+  meaning.forEach((c, i) => { c.reason = reasons[i] || c.reason; });
 }
 
 // The documents on a board that the user can see now, as cards to analyse. Vectors
 // only improve the results, so without them it carries on.
 async function boardCards(req, onBoard) {
-  const ids = onBoard.map(o => o.doc_id);
+  const docField = config.vector.enabled ? config.vector.doc_field : null;
   const found = new Map();
-  for (let i = 0; i < ids.length; i += SUGGEST_BATCH) {
+  await inBatches(onBoard.map(o => o.doc_id), SUGGEST_BATCH, async slice => {
     const data = await osSearch({
-      size: SUGGEST_BATCH,
-      _source: SEARCH_FIELDS,
-      query: { bool: { filter: [{ terms: { [F.id]: ids.slice(i, i + SUGGEST_BATCH) } }, roleFilter(req.session.user.roles)] } },
+      size: slice.length,
+      _source: docField ? [...SEARCH_FIELDS, docField] : SEARCH_FIELDS,
+      query: { bool: { filter: [{ terms: { [F.id]: slice } }, roleFilter(req.session.user.roles)] } },
       script_fields: START_OF_TEXT,
     });
     for (const hit of data.hits.hits) {
       const doc = normalizeDoc(hit._source);
-      found.set(doc.id, { doc, text: String(((hit.fields || {}).like_text || [])[0] || ''), time: parseDocDate(hit._source[F.created]) });
+      const mean = docField && hit._source[docField];
+      found.set(doc.id, {
+        doc,
+        text: String(((hit.fields || {}).like_text || [])[0] || ''),
+        time: parseDocDate(hit._source[F.created]),
+        vector: Array.isArray(mean) && mean.length ? Float32Array.from(mean) : undefined,
+      });
     }
-  }
+  });
   const cards = onBoard.filter(o => found.has(o.doc_id)).map(o => {
-    const { doc, text, time } = found.get(o.doc_id);
-    return { id: o.id, doc, text, group: o.group, time: o.date ? Date.parse(`${o.date}T00:00:00Z`) : time };
+    const { doc, text, time, vector } = found.get(o.doc_id);
+    return { id: o.id, doc, text, group: o.group, vector, time: o.date ? Date.parse(`${o.date}T00:00:00Z`) : time };
   });
   let vectorsFailed = false;
-  if (config.vector.enabled) {
+  // Documents indexed before the whole-document vector existed, or with no text.
+  const without = cards.filter(card => !card.vector);
+  if (config.vector.enabled && without.length) {
     try {
       const means = new Map();
-      await forEachVectors(req, cards.map(c => c.doc.id), [], (id, source) => {
+      await forEachVectors(req, without.map(c => c.doc.id), [], (id, source) => {
         const vector = meanVector((source[config.vector.field] || []).map(p => p.knn));
         if (vector) means.set(id, Float32Array.from(vector));
       });
-      for (const card of cards) card.vector = means.get(card.doc.id);
+      for (const card of without) card.vector = means.get(card.doc.id);
     } catch (err) {
       vectorsFailed = true;
       console.warn('Board suggestions without vectors:', err.message);
@@ -829,38 +944,112 @@ async function boardCards(req, onBoard) {
   return { cards, vectorsFailed };
 }
 
+// The last answers worked out, so reopening an unchanged board needs no work.
+// Kept per person and collection, for an exact match on everything that decides
+// the answer: which documents they can see now and when each last changed, what
+// the board holds and says, and whether similar documents were asked for.
+const MAX_REMEMBERED_SUGGESTIONS = 20;
+const rememberedSuggestions = new Map();
+
+async function suggestionSignature(req, board, onBoard, similar) {
+  const visible = [];
+  await inBatches(onBoard.map(o => o.doc_id), SIGNATURE_BATCH, async slice => {
+    const data = await osSearch({
+      size: slice.length,
+      _source: [F.id, F.modified],
+      query: { bool: { filter: [{ terms: { [F.id]: slice } }, roleFilter(req.session.user.roles)] } },
+    });
+    for (const hit of data.hits.hits) visible.push([firstValue(hit._source[F.id]), hit._source[F.modified]]);
+  });
+  visible.sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  return crypto.createHash('sha256').update(JSON.stringify({
+    similar,
+    visible,
+    cards: onBoard.map(o => [o.id, o.doc_id, o.group, o.date]),
+    entities: board.objects.filter(o => ENTITY_KINDS.includes(o.kind) && o.title).map(o => [o.id, o.title]),
+    connections: board.connections.map(c => [c.from, c.to]),
+    dismissed: board.dismissed,
+  })).digest('hex');
+}
+
+function rememberSuggestions(key, signature, answer) {
+  rememberedSuggestions.delete(key);
+  rememberedSuggestions.set(key, { signature, answer });
+  if (rememberedSuggestions.size > MAX_REMEMBERED_SUGGESTIONS) {
+    rememberedSuggestions.delete(rememberedSuggestions.keys().next().value);
+  }
+}
+
 const unitVector = v => {
   const norm = Math.hypot(...v) || 1;
   return v.map(x => x / norm);
 };
 
+const ENTITY_KINDS = ['person', 'place', 'org', 'event'];
+
+function suggestionsBusy(owner, res, message) {
+  if (boardSuggestions.has(owner)) {
+    res.status(429).json({ error: message });
+    return true;
+  }
+  if (suggestWorkers >= MAX_SUGGEST_WORKERS) {
+    res.status(429).json({ error: 'The server is busy working out other suggestions. Try again shortly.' });
+    return true;
+  }
+  return false;
+}
+
+// How far this person's suggestions have got, for the panel to show.
+app.get('/api/collections/:id/board/suggestions/status', requireAuth, (req, res) => {
+  const owner = collectionOwner(req);
+  collections.get(owner, req.params.id);
+  res.json({ stage: boardSuggestions.get(owner) || null });
+});
+
 app.get('/api/collections/:id/board/suggestions', requireAuth, async (req, res) => {
   const owner = collectionOwner(req);
   const { id } = collections.get(owner, req.params.id);
   const board = collections.board(owner, id);
-  if (boardSuggestions.has(owner)) return res.status(429).json({ error: 'Already working on suggestions. Try again when they have finished' });
-  boardSuggestions.add(owner);
+  const similar = queryParam(req, 'similar') === '1';
+  if (suggestionsBusy(owner, res, 'Already working on suggestions. Try again when they\'ve finished.')) return;
+  boardSuggestions.set(owner, 'Reading the documents on the board…');
+  const started = Date.now();
   try {
     const onBoard = board.objects.filter(o => o.kind === 'doc');
+    const key = `${owner}|${id}|${similar}`;
+    const signature = await suggestionSignature(req, board, onBoard, similar);
+    const remembered = rememberedSuggestions.get(key);
+    if (remembered && remembered.signature === signature) {
+      return res.json({ ...remembered.answer, revision: board.revision, remembered: true });
+    }
     const { cards, vectorsFailed } = await boardCards(req, onBoard);
-    const suggestions = suggestBoard({
+    const read = Date.now() - started;
+    boardSuggestions.set(owner, similar ? 'Comparing every document with the others…' : 'Working out connections and groups…');
+    const suggestions = await runSuggestWorker('suggest', {
       cards,
-      entities: board.objects.filter(o => ['person', 'place', 'org', 'event'].includes(o.kind) && o.title),
+      entities: board.objects.filter(o => ENTITY_KINDS.includes(o.kind) && o.title),
       connections: board.connections,
       dismissed: board.dismissed,
+      similar,
     });
+    const afterWork = Date.now();
     if (suggestions.meaning_used) {
+      boardSuggestions.set(owner, 'Finding the passages that matched…');
       await addPassageEvidence(req, cards, suggestions.connections).catch(err => {
         console.warn('Board suggestions without passages:', err.message);
       });
     }
-    res.json({
-      revision: board.revision,
+    const { timings, ...result } = suggestions;
+    console.log(`Suggestions on ${cards.length} cards${similar ? ', with similar documents' : ''}: reading ${read}ms, `
+      + `${Object.entries(timings).map(([step, ms]) => `${step} ${ms}ms`).join(', ')}, passages ${Date.now() - afterWork}ms`);
+    const answer = {
       analysed: cards.length,
       unavailable: onBoard.length - cards.length,
       vectors_failed: vectorsFailed,
-      ...suggestions,
-    });
+      ...result,
+    };
+    if (!vectorsFailed) rememberSuggestions(key, signature, answer);
+    res.json({ ...answer, revision: board.revision });
   } catch (err) {
     console.error('Board suggestions error:', err.message);
     res.status(502).json({ error: 'Could not work out suggestions', detail: err.message });
@@ -878,14 +1067,14 @@ app.post('/api/collections/:id/board/groups/:groupId/rate', requireAuth, async (
   const group = board.groups.find(g => g.id === req.params.groupId);
   if (!group) return res.status(404).json({ error: 'Group not found' });
   const members = board.objects.filter(o => o.group === group.id);
-  if (boardSuggestions.has(owner)) return res.status(429).json({ error: 'Already reading this board. Try again when that has finished' });
-  boardSuggestions.add(owner);
+  if (suggestionsBusy(owner, res, 'Already reading this board. Try again when that has finished.')) return;
+  boardSuggestions.set(owner, 'Rating the group…');
   try {
     const { cards, vectorsFailed } = await boardCards(req, board.objects.filter(o => o.kind === 'doc'));
     const inGroup = new Set(cards.filter(c => c.group === group.id).map(c => c.id));
     if (inGroup.size < 2) return res.status(400).json({ error: 'A group needs at least two documents you can see to be rated' });
     res.json({
-      quality: { ...rateGroup(cards, [...inGroup]), members: members.map(o => o.id), left_out: 0 },
+      quality: { ...(await runSuggestWorker('rate', { cards, members: [...inGroup] })), members: members.map(o => o.id), left_out: 0 },
       rated: inGroup.size,
       vectors_failed: vectorsFailed,
     });
@@ -1268,11 +1457,13 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: status < 500 && err.expose ? err.message : 'Internal server error' });
 });
 
-app.listen(PORT, () => {
+// With vector.enabled: auto, find out before taking searches whether the index has vectors.
+vectorState.check().finally(() => app.listen(PORT, () => {
   console.log(`Frogmouth Search ${VERSION} listening on port ${PORT}`);
   console.log(`Config loaded from ${config.configPath}`);
   console.log(`OpenSearch at ${opensearch.describe()}, index ${SEARCH_INDEX}`);
   console.log(`Auth: ${auth.describe()}`);
   console.log(`Collections: ${collections.describe()}`);
   for (const [scheme, d] of Object.entries(downloaders)) console.log(`Downloads (${scheme}): ${d.describe()}`);
-});
+  console.log(`Vector search: ${config.vector.mode === 'auto' ? `auto (${config.vector.enabled ? 'on' : 'off'} for now)` : config.vector.mode}`);
+}));
